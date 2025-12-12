@@ -1,0 +1,1276 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>EcoQuest - קליקר סביבתי עם סאונד משופר</title>
+    <!-- טעינת Tailwind CSS לצורך עיצוב מהיר ורספונסיבי -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Varela+Round:wght@400;700;900&display=swap" rel="stylesheet">
+    <!-- טעינת Tone.js לצורך יצירת אפקטי סאונד -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/tone/14.8.49/Tone.js"></script>
+    <!-- טעינת ספריות Firebase לצורך אימות ושמירת נתונים -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged, GoogleAuthProvider, signInWithPopup, signOut } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, setDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        setLogLevel('debug');
+
+        // הגדרות גלובליות
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+        
+        // הגדרות Gemini API
+        const apiKey = "";
+        const GEMINI_API_URL = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`;
+        const MAX_RETRIES = 5;
+        const INITIAL_BACKOFF_MS = 1000;
+
+        // רשימת אימוג'ים מתחלפים (כל 100 נקודות)
+        const EMOJI_LIST = ['🌳', '🌲', '🌴', '🌵', '🌾', '🌿', '☘️', '🍀', '🍁', '🍂', '🍃', '🍄', '🌍', '🌎', '🌏', '🌑', '🌒', '🌓', '🌔', '🌕', '🌞', '🌟', '💧', '🌊', '🌈'];
+
+        let app, db, auth;
+        let userId = null;
+        let dbInitialized = false;
+        let authStateReady = false; 
+        let audioContextInitialized = false; // דגל לאתחול אודיו
+
+        // משתנים למערכת האנטי-באג
+        let lastScore = 0;
+        let lastCheckTime = Date.now();
+        const MAX_IMPOSSIBLE_GAIN = 1000000; // סף רווח מיידי מקסימלי סביר
+
+        // --- הגדרות שדרוגים מורחבות (24 סה"כ) ---
+        const UPGRADE_DEFINITIONS = {
+            // Tier 1 (Existing)
+            treeSeed: { name: 'זרעי עצים', desc: 'משפר את הכוח לקליק (PPC +1).', baseCost: 10, costMultiplier: 1.5, ppc: 1, pps: 0, emoji: '🌱' },
+            solarPanel: { name: 'פאנל סולארי', desc: 'מייצר כוח ירוק אוטומטי (PPS +5).', baseCost: 100, costMultiplier: 1.8, ppc: 0, pps: 5, emoji: '⚡' },
+            carbonFilter: { name: 'מסנן פחמן', desc: 'מסנן אוויר מתקדם (PPC +5).', baseCost: 500, costMultiplier: 1.6, ppc: 5, pps: 0, emoji: '💨' },
+            hydroFarm: { name: 'חוות הידרופוניקה', desc: 'מערכת גידול אוטומטית (PPS +50).', baseCost: 5000, costMultiplier: 2.0, ppc: 0, pps: 50, emoji: '💧' },
+            
+            // Tier 2 (New 20)
+            windTurbine: { name: 'טורבינת רוח', desc: 'מייצרת אנרגיה יציבה (PPS +150).', baseCost: 15000, costMultiplier: 1.9, ppc: 0, pps: 150, emoji: '🌬️' },
+            ecoDrone: { name: 'רחפן אקולוגי', desc: 'אוסף פסולת ביעילות (PPC +15).', baseCost: 50000, costMultiplier: 1.7, ppc: 15, pps: 0, emoji: '🚁' },
+            waterPurifier: { name: 'מטהר מים', desc: 'מנקה מקורות מים גדולים (PPS +500).', baseCost: 100000, costMultiplier: 2.1, ppc: 0, pps: 500, emoji: '🌊' },
+            recyclingHub: { name: 'מרכז מיחזור אוטומטי', desc: 'ממקסם את יעילות המיחזור (PPC +40).', baseCost: 250000, costMultiplier: 1.65, ppc: 40, pps: 0, emoji: '♻️' },
+            bioFuelPlant: { name: 'מפעל דלק ביולוגי', desc: 'המרת פסולת לאנרגיה (PPS +1,500).', baseCost: 500000, costMultiplier: 2.05, ppc: 0, pps: 1500, emoji: '⛽' },
+            cityPlan: { name: 'תכנון עיר ירוקה', desc: 'השפעה רחבה על ה-PPC (+100).', baseCost: 1000000, costMultiplier: 1.7, ppc: 100, pps: 0, emoji: '🏙️' },
+            oceanCleaner: { name: 'מערכת ניקוי אוקיינוסים', desc: 'מנטרלת זיהום ימי (PPS +5,000).', baseCost: 3000000, costMultiplier: 2.2, ppc: 0, pps: 5000, emoji: '🐠' },
+            verticalFarm: { name: 'חווה אנכית', desc: 'מייעלת שימוש בקרקע (PPC +250).', baseCost: 8000000, costMultiplier: 1.8, ppc: 250, pps: 0, emoji: '🥕' },
+            geothermal: { name: 'אנרגיה גיאותרמית', desc: 'כוח תת-קרקעי (PPS +15,000).', baseCost: 20000000, costMultiplier: 2.15, ppc: 0, pps: 15000, emoji: '🌋' },
+            aiOptimizer: { name: 'מערכת AI למיטוב', desc: 'מייעלת את כל פעולות הקליק (PPC +600).', baseCost: 50000000, costMultiplier: 1.75, ppc: 600, pps: 0, emoji: '🧠' },
+            synMeat: { name: 'מעבדה לבשר מתורבת', desc: 'מפחיתה פליטות חקלאיות (PPS +50,000).', baseCost: 100000000, costMultiplier: 2.3, ppc: 0, pps: 50000, emoji: '🧪' },
+            atmCapture: { name: 'לכידת פחמן אטמוספרי', desc: 'ניקוי ישיר מהאוויר (PPC +2,000).', baseCost: 300000000, costMultiplier: 1.85, ppc: 2000, pps: 0, emoji: '☁️' },
+            microbial: { name: 'ניקוי מיקרוביאלי', desc: 'מפרק זיהום אורגני (PPS +200,000).', baseCost: 800000000, costMultiplier: 2.25, ppc: 0, pps: 200000, emoji: '🔬' },
+            globalNet: { name: 'רשת שיתוף גלובלית', desc: 'מאחד כוחות קליק עולמיים (PPC +5,000).', baseCost: 2000000000, costMultiplier: 1.9, ppc: 5000, pps: 0, emoji: '🌐' },
+            fusionReactor: { name: 'כור היתוך נקי', desc: 'אנרגיה אינסופית (PPS +1,000,000).', baseCost: 5000000000, costMultiplier: 2.35, ppc: 0, pps: 1000000, emoji: '⚛️' },
+            terraformer: { name: 'יחידת טרה-פורמינג', desc: 'השפעה על אקלים כוכבי לכת (PPC +15,000).', baseCost: 10000000000, costMultiplier: 1.95, ppc: 15000, pps: 0, emoji: '🌍' },
+            greenLaw: { name: 'חוק ירוק אוניברסלי', desc: 'רגולציה מחייבת (PPS +5,000,000).', baseCost: 50000000000, costMultiplier: 2.4, ppc: 0, pps: 5000000, emoji: '⚖️' },
+            starSeeds: { name: 'זרעים בין-כוכביים', desc: 'טכנולוגיית חיים מתקדמת (PPC +50,000).', baseCost: 150000000000, costMultiplier: 2.0, ppc: 50000, pps: 0, emoji: '💫' },
+            galactic: { name: 'ניקוי גלקטי', desc: 'מטהר את כל המערכת (PPS +20,000,000).', baseCost: 500000000000, costMultiplier: 2.45, ppc: 0, pps: 20000000, emoji: '🌌' },
+            ecoUtopia: { name: 'אוטופיה אקולוגית', desc: 'המטרה הסופית (PPC +100,000).', baseCost: 1000000000000, costMultiplier: 2.05, ppc: 100000, pps: 0, emoji: '🧘' },
+        };
+        
+        /**
+         * יוצר את אובייקט נתוני המשחק ההתחלתי על בסיס ההגדרות.
+         */
+        function initializeGameData() {
+            const initialUpgrades = {};
+            for (const key in UPGRADE_DEFINITIONS) {
+                const def = UPGRADE_DEFINITIONS[key];
+                initialUpgrades[key] = {
+                    level: 0,
+                    baseCost: def.baseCost,
+                    costMultiplier: def.costMultiplier,
+                    ppc: def.ppc,
+                    pps: def.pps,
+                };
+            }
+            return {
+                score: 0,
+                ppc: 1, 
+                pps: 0, 
+                upgrades: initialUpgrades
+            };
+        }
+
+        let gameData = initializeGameData();
+
+
+        // אלמנטים ב-DOM
+        const scoreDisplay = document.getElementById('scoreDisplay');
+        const ppcDisplay = document.getElementById('ppcDisplay');
+        const ppsDisplay = document.getElementById('ppsDisplay');
+        const userIdDisplay = document.getElementById('userIdDisplay');
+        const messageBox = document.getElementById('messageBox');
+        const gameContainer = document.getElementById('gameContainer');
+        const googleSignInButton = document.getElementById('googleSignInButton');
+        const loginStatusDisplay = document.getElementById('loginStatusDisplay');
+        const chatModal = document.getElementById('chatModal');
+        const chatOutput = document.getElementById('chatOutput');
+        const chatInput = document.getElementById('chatInput');
+        const visionOutput = document.getElementById('visionOutput');
+        const clickEmoji = document.getElementById('clickEmoji'); // אלמנט האימוג'י
+
+
+        // --- פונקציות עזר כלליות ---
+
+        /**
+         * פונקציה לאתחול AudioContext של Tone.js והתחלת השמע.
+         */
+        function initializeAudioContext() {
+            if (!audioContextInitialized) {
+                try {
+                    Tone.start();
+                    audioContextInitialized = true;
+                    console.log("AudioContext initialized.");
+                } catch (e) {
+                    console.error("Failed to start Tone.js AudioContext:", e);
+                }
+            }
+        }
+        
+        // --- סינתיסייזרים לאפקטים קוליים ---
+        
+        const clickSynth = new Tone.MembraneSynth({
+            "envelope": {
+                "attack": 0.005,
+                "decay": 0.1,
+                "sustain": 0.01,
+                "release": 0.05
+            },
+            "octaves": 0.5,
+            "pitchDecay": 0.1
+        }).toDestination();
+        
+        const upgradeSynth = new Tone.PolySynth(Tone.Synth, {
+            volume: -5,
+            oscillator: { type: "triangle" },
+            envelope: { attack: 0.05, decay: 0.2, sustain: 0.1, release: 1 }
+        }).toDestination();
+
+        const aiSynth = new Tone.FMSynth({
+            volume: -8,
+            harmonicity: 8,
+            modulationIndex: 2,
+            oscillator: { type: "sine" },
+            envelope: { attack: 0.01, decay: 2, sustain: 0.1, release: 2 },
+            modulation: { type: "square" },
+            modulationEnvelope: { attack: 0.002, decay: 0.2, sustain: 0, release: 0.2 }
+        }).toDestination();
+        
+        window.playClickSound = function() {
+            initializeAudioContext();
+            if (audioContextInitialized) {
+                clickSynth.triggerAttackRelease("C5", "8n");
+            }
+        }
+        
+        window.playUpgradeSound = function() {
+            initializeAudioContext();
+            if (audioContextInitialized) {
+                const now = Tone.now();
+                upgradeSynth.triggerAttackRelease("C5", "16n", now);
+                upgradeSynth.triggerAttackRelease("E5", "16n", now + 0.05);
+                upgradeSynth.triggerAttackRelease("G5", "16n", now + 0.1);
+                upgradeSynth.triggerAttackRelease("C6", "8n", now + 0.15);
+            }
+        }
+
+        window.playAiSound = function() {
+            initializeAudioContext();
+            if (audioContextInitialized) {
+                aiSynth.triggerAttackRelease("A5", "8n");
+            }
+        }
+
+        async function fetchWithExponentialBackoff(url, options, retries = 0) {
+            try {
+                const response = await fetch(url, options);
+                if (!response.ok) {
+                    throw new Error(`HTTP error! status: ${response.status}`);
+                }
+                return response;
+            } catch (error) {
+                if (retries < MAX_RETRIES) {
+                    const delay = INITIAL_BACKOFF_MS * Math.pow(2, retries) + Math.random() * 1000;
+                    console.log(`Retrying in ${delay}ms... (Attempt ${retries + 1}/${MAX_RETRIES})`);
+                    await new Promise(resolve => setTimeout(resolve, delay));
+                    return fetchWithExponentialBackoff(url, options, retries + 1);
+                } else {
+                    console.error("Max retries reached. Failed to fetch:", error);
+                    throw error;
+                }
+            }
+        }
+
+
+        function showMessage(msg, type = 'info') {
+            messageBox.textContent = msg;
+            messageBox.className = 'p-3 rounded-xl shadow-lg mt-4 w-full text-center font-semibold';
+            if (type === 'error') {
+                messageBox.classList.add('bg-red-600', 'text-white');
+            } else if (type === 'success') {
+                messageBox.classList.add('bg-green-100', 'text-green-800');
+            } else {
+                messageBox.classList.add('bg-blue-100', 'text-blue-800');
+            }
+            messageBox.style.display = 'block';
+            setTimeout(() => {
+                messageBox.style.display = 'none';
+            }, 5000);
+        }
+
+        /**
+         * מערכת אנטי-באג בסיסית: בודקת קפיצות ניקוד לא סבירות.
+         * @param {string} actionType - סוג הפעולה שהפעילה את הבדיקה.
+         */
+        function validateGameState(actionType) {
+            const currentTime = Date.now();
+            const timeElapsed = (currentTime - lastCheckTime) / 1000; // בשניות
+            const scoreChange = gameData.score - lastScore;
+            
+            // בדיקה 1: לוגיקת צבירה אוטומטית לא סבירה
+            // תוקן: מאפשר את מלוא ה-PPS גם אם הבדיקה תכופה, ומוסיף באפר משמעותי
+            if (actionType === 'PPS_LOOP') {
+                //PPS סביר לכל היותר: ה-PPS עצמו + באפר גדול, ללא תלות בזמן שחלף מאז לחיצה ידנית
+                const maxExpectedGain = gameData.pps * 1.5 + 2000; 
+                if (scoreChange > maxExpectedGain) {
+                    console.error(`[ANTI-BUG] PPS: ניקוד לא סביר. שינוי: ${scoreChange.toLocaleString()}, צפוי מקסימלי: ${maxExpectedGain.toLocaleString()}`);
+                    gameData.score = lastScore; 
+                    return showMessage("זוהתה פעולה אוטומטית לא סבירה. הניקוד אופס לערך האחרון שנשמר.", 'error');
+                }
+            }
+            
+            // בדיקה 2: קפיצת ניקוד בלתי אפשרית בלחיצה ידנית
+            if (scoreChange > MAX_IMPOSSIBLE_GAIN) {
+                 // אם הקליק יחיד נותן יותר מדי, אבל הניקוד גדול בהרבה מה-PPC
+                 if (scoreChange > gameData.ppc * 1.5) { 
+                    console.error(`[ANTI-BUG] MANUAL: קפיצת ניקוד בלתי אפשרית. שינוי: ${scoreChange.toLocaleString()}`);
+                    gameData.score = lastScore; 
+                    return showMessage("זוהתה קפיצת ניקוד לא חוקית. הניקוד אופס לערך האחרון שנשמר.", 'error');
+                 }
+            }
+
+
+            // אם עבר את הבדיקות, עדכן את המצב לבדיקה הבאה
+            lastScore = gameData.score;
+            lastCheckTime = currentTime;
+        }
+
+
+        /**
+         * מעדכן את ממשק המשתמש בהתאם למצב הנוכחי של המשחק.
+         */
+        function updateUI() {
+            const score = Math.floor(gameData.score);
+            scoreDisplay.textContent = score.toLocaleString();
+            ppcDisplay.textContent = gameData.ppc.toLocaleString();
+            ppsDisplay.textContent = gameData.pps.toLocaleString();
+            
+            // עדכון אימוג'י לפי כל 100 קפיצות בניקוד
+            const emojiIndex = Math.floor(score / 100) % EMOJI_LIST.length;
+            const currentEmoji = EMOJI_LIST[emojiIndex];
+            const emojiEl = document.getElementById('clickEmoji');
+            if (emojiEl && emojiEl.textContent !== currentEmoji) {
+                emojiEl.textContent = currentEmoji;
+            }
+
+            updateUpgradeButtons();
+        }
+
+        function recalculateStats() {
+            let totalPPC = 1; 
+            let totalPPS = 0; 
+
+            for (const key in gameData.upgrades) {
+                const upgrade = gameData.upgrades[key];
+                totalPPC += upgrade.level * upgrade.ppc;
+                totalPPS += upgrade.level * upgrade.pps;
+            }
+
+            gameData.ppc = totalPPC;
+            gameData.pps = totalPPS;
+        }
+
+        function calculateCost(upgrade) {
+            return Math.floor(upgrade.baseCost * Math.pow(upgrade.costMultiplier, upgrade.level));
+        }
+
+        function updateUpgradeButtons() {
+            for (const key in gameData.upgrades) {
+                const upgrade = gameData.upgrades[key];
+                const cost = calculateCost(upgrade);
+                const button = document.getElementById(`${key}Button`);
+                const levelSpan = document.getElementById(`${key}Level`);
+                const costSpan = document.getElementById(`${key}Cost`);
+
+                if (levelSpan) levelSpan.textContent = upgrade.level;
+                if (costSpan) costSpan.textContent = cost.toLocaleString();
+
+                if (button) {
+                    button.disabled = gameData.score < cost;
+                    button.classList.toggle('opacity-50', button.disabled);
+                    button.classList.toggle('cursor-not-allowed', button.disabled);
+                }
+            }
+        }
+        
+        // --- פונקציות Firestore ושמירת נתונים ---
+
+        async function saveGameData() {
+            if (!dbInitialized || !userId) return;
+
+            try {
+                const userDocRef = doc(db, `artifacts/${appId}/users/${userId}/gameData`, 'ecoQuestState');
+                await setDoc(userDocRef, gameData, { merge: true });
+            } catch (error) {
+                console.error("Error saving game state:", error);
+            }
+        }
+
+        function setupGameListener() {
+            if (!dbInitialized || !userId) return;
+
+            const userDocRef = doc(db, `artifacts/${appId}/users/${userId}/gameData`, 'ecoQuestState');
+
+            onSnapshot(userDocRef, (docSnap) => {
+                if (docSnap.exists()) {
+                    const loadedData = docSnap.data();
+                    
+                    gameData.score = loadedData.score !== undefined ? loadedData.score : 0;
+                    
+                    for (const key in UPGRADE_DEFINITIONS) {
+                        if (loadedData.upgrades && loadedData.upgrades[key]) {
+                            if (gameData.upgrades[key]) {
+                                gameData.upgrades[key].level = loadedData.upgrades[key].level;
+                            }
+                        }
+                    }
+
+                    recalculateStats();
+                    updateUI();
+                } else {
+                    saveGameData();
+                }
+            }, (error) => {
+                console.error("Error setting up game listener:", error);
+            });
+        }
+        
+        // --- לוגיקת משחק ---
+
+        function gameLoop() {
+            // שמירת הניקוד הקודם לבדיקת אנטי-באג
+            lastScore = gameData.score;
+
+            if (gameData.pps > 0) {
+                gameData.score += gameData.pps;
+                
+                validateGameState('PPS_LOOP');
+
+                updateUI(); 
+                
+                clearTimeout(window.saveTimer);
+                window.saveTimer = setTimeout(saveGameData, 500);
+            }
+            
+            setTimeout(gameLoop, 1000); 
+        }
+
+        window.handleGameClick = function() {
+            if (!userId) {
+                showMessage("מערכת האימות עדיין נטענת או שאינך מחובר. אנא המתן רגע.", 'error');
+                return;
+            }
+            
+            window.playClickSound();
+
+            lastScore = gameData.score; 
+
+            gameData.score += gameData.ppc;
+            
+            validateGameState('MANUAL_CLICK');
+            
+            updateUI();
+            
+            const ppc = gameData.ppc;
+            const gameButton = document.getElementById('mainClickButton');
+            const rect = gameButton.getBoundingClientRect();
+
+            const floatText = document.createElement('div');
+            floatText.textContent = `+${ppc.toLocaleString()}`;
+            floatText.className = 'float-score absolute text-3xl font-black text-green-700 pointer-events-none whitespace-nowrap';
+            
+            const startX = rect.left + rect.width / 2 + (Math.random() - 0.5) * 50;
+            const startY = rect.top + rect.height / 2 + (Math.random() - 0.5) * 50;
+
+            floatText.style.left = `${startX}px`;
+            floatText.style.top = `${startY}px`;
+            floatText.style.transform = 'translate(-50%, -50%)'; 
+
+            document.body.appendChild(floatText);
+
+            setTimeout(() => {
+                floatText.remove();
+            }, 1000);
+
+            gameButton.classList.add('scale-[0.98]', 'shadow-inner');
+            setTimeout(() => {
+                gameButton.classList.remove('scale-[0.98]', 'shadow-inner');
+            }, 100);
+
+            clearTimeout(window.saveTimer);
+            window.saveTimer = setTimeout(saveGameData, 500);
+        };
+
+        window.buyUpgrade = function(upgradeKey) {
+            if (!authStateReady) return showMessage("נא להמתין לאימות.", 'error');
+
+            const upgrade = gameData.upgrades[upgradeKey];
+            const cost = calculateCost(upgrade);
+
+            if (gameData.score >= cost) {
+                gameData.score -= cost;
+                upgrade.level += 1;
+                
+                recalculateStats();
+                updateUI();
+                saveGameData();
+                const upgradeDef = UPGRADE_DEFINITIONS[upgradeKey];
+                showMessage(`!רכשת: ${upgradeDef.name} רמה ${upgrade.level}. עלות הבאה: ${calculateCost(upgrade).toLocaleString()}`, 'success');
+                
+                window.playUpgradeSound();
+
+            } else {
+                showMessage("אין מספיק כוח ירוק לרכישה זו.", 'error');
+            }
+        };
+
+        // --- לוגיקת איפוס עם חלון קופץ ---
+
+        window.showResetModal = function() {
+            if (!authStateReady) return showMessage("נא להמתין לאימות.", 'error');
+            const modal = document.getElementById('resetModal');
+            if (modal) {
+                modal.classList.remove('hidden');
+                modal.classList.add('flex');
+            }
+        };
+
+        window.confirmReset = function() {
+            window.cancelReset(); 
+
+             if (!dbInitialized || !userId) {
+                showMessage("המשחק עדיין לא מוכן לאיפוס.", 'error');
+                return;
+            }
+            gameData = initializeGameData();
+            recalculateStats();
+            updateUI();
+            saveGameData();
+            showMessage("!המשחק אופס בהצלחה, מתחילים לנקות מחדש", 'info');
+        };
+
+        window.cancelReset = function() {
+            const modal = document.getElementById('resetModal');
+            if (modal) {
+                modal.classList.remove('flex');
+                modal.classList.add('hidden');
+            }
+        };
+
+        // --- לוגיקת Gemini AI ---
+
+        window.openChatModal = function(type) {
+            window.playAiSound();
+            
+            window.chatType = type; 
+            chatOutput.innerHTML = '';
+            chatInput.value = '';
+            visionOutput.classList.add('hidden');
+            chatInput.placeholder = type === 'VISION' ? '...מה תרצה לדעת על העולם הנקי שלך' : '...שאל את ה-AI על כל נושא אקולוגי';
+            
+            if (type === 'VISION') {
+                visionOutput.classList.remove('hidden');
+                visionOutput.innerHTML = '<div class="text-center text-gray-500">לחץ על "דמיין" כדי ליצור את התיאור.</div>';
+                document.getElementById('chatTitle').textContent = '✨ דמיין את העולם הנקי';
+                document.getElementById('chatSendButton').textContent = 'דמיין';
+            } else {
+                document.getElementById('chatTitle').textContent = '✨ שאל את ה-Eco-AI';
+                document.getElementById('chatSendButton').textContent = 'שאל';
+            }
+
+            chatModal.classList.remove('hidden');
+            chatModal.classList.add('flex');
+        }
+
+        window.closeChatModal = function() {
+            chatModal.classList.remove('flex');
+            chatModal.classList.add('hidden');
+        }
+
+        window.sendChatQuery = async function() {
+            const query = chatInput.value.trim();
+            if (!query && window.chatType === 'CHAT') return;
+
+            const isVision = window.chatType === 'VISION';
+            
+            chatInput.disabled = true;
+            document.getElementById('chatSendButton').disabled = true;
+            chatOutput.innerHTML = `<div class="text-center p-4 text-blue-500">טוען תשובה... ⏳</div>`;
+
+            let userQuery;
+            let systemPrompt;
+            let tools;
+
+            if (isVision) {
+                const score = Math.floor(gameData.score).toLocaleString();
+                const ppc = gameData.ppc.toLocaleString();
+                const pps = gameData.pps.toLocaleString();
+
+                userQuery = `Based on these stats (Green Power Score: ${score}, PPC: ${ppc}, PPS: ${pps}), describe in a highly descriptive, narrative, and poetic style what a clean Earth, achieved by this level of effort, would look like. The description MUST be short, about 3-4 concise paragraphs, and no more than 10 lines of text in total. Focus on sensory details (smell, sight, sound) and the flourishing of nature and human technology.`;
+                systemPrompt = "You are a visionary narrator describing a pristine, future Earth in great detail, based on ecological and technological advancement data. Ensure the output is concise, approximately 10 lines maximum. Write the response in Hebrew.";
+                tools = []; 
+                visionOutput.innerHTML = ''; 
+            } else {
+                userQuery = query;
+                systemPrompt = "You are an expert Ecological AI assistant for the EcoQuest game. Answer the user's question about ecology, environment, or sustainability accurately and concisely. The answer MUST NOT exceed 10 lines of text. Include external source citations when possible. Respond in Hebrew.";
+                tools = [{ "google_search": {} }]; 
+            }
+
+
+            const payload = {
+                contents: [{ parts: [{ text: userQuery }] }],
+                systemInstruction: { parts: [{ text: systemPrompt }] },
+                tools: tools,
+            };
+
+            try {
+                const response = await fetchWithExponentialBackoff(GEMINI_API_URL, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+                const result = await response.json();
+                
+                const candidate = result.candidates?.[0];
+                let generatedText = "אירעה שגיאה בעיבוד התשובה.";
+                let sourcesHtml = "";
+
+                if (candidate && candidate.content?.parts?.[0]?.text) {
+                    generatedText = candidate.content.parts[0].text;
+                    
+                    const groundingMetadata = candidate.groundingMetadata;
+                    if (groundingMetadata && groundingMetadata.groundingAttributions) {
+                        const sources = groundingMetadata.groundingAttributions
+                            .map((attribution, index) => {
+                                const uri = attribution.web?.uri;
+                                const title = attribution.web?.title || `מקור ${index + 1}`;
+                                if (uri) {
+                                    return `<li class="mt-1"><a href="${uri}" target="_blank" class="text-blue-500 hover:text-blue-700 underline text-xs">${title}</a></li>`;
+                                }
+                                return null;
+                            })
+                            .filter(Boolean);
+                        
+                        if (sources.length > 0) {
+                            sourcesHtml = `<div class="mt-4 pt-3 border-t border-gray-200 text-sm text-gray-600"><strong>מקורות מידע:</strong><ul class="list-disc list-inside space-y-1 pr-4">${sources.join('')}</ul></div>`;
+                        }
+                    }
+                }
+
+                if (isVision) {
+                    visionOutput.innerHTML = `<div class="p-4 bg-green-50 rounded-lg text-gray-800 whitespace-pre-wrap">${generatedText}</div>`;
+                    chatOutput.innerHTML = ''; 
+                } else {
+                    chatOutput.innerHTML = `<div class="p-4 bg-white rounded-lg text-gray-800 whitespace-pre-wrap">${generatedText} ${sourcesHtml}</div>`;
+                    chatInput.value = ''; 
+                }
+
+
+            } catch (error) {
+                console.error("Gemini API call failed:", error);
+                chatOutput.innerHTML = `<div class="text-center p-4 text-red-500">❌ שגיאה בחיבור ל-AI: ${error.message}</div>`;
+            } finally {
+                chatInput.disabled = false;
+                document.getElementById('chatSendButton').disabled = false;
+                if (!isVision) {
+                    chatInput.focus();
+                }
+            }
+        }
+
+        // --- לוגיקת אימות גוגל ---
+
+        window.signInWithGoogle = async function() {
+            if (!dbInitialized) return showMessage("האתחול לא הושלם.", 'error');
+            try {
+                const provider = new GoogleAuthProvider();
+                await signInWithPopup(auth, provider);
+            } catch (error) {
+                console.error("Google Sign-In Error:", error);
+                if (error.code !== 'auth/popup-closed-by-user') {
+                     showMessage(`שגיאה בהתחברות לגוגל: ${error.message}`, 'error');
+                }
+            }
+        }
+        
+        window.signOutUser = async function() {
+            if (!dbInitialized) return;
+            try {
+                await signOut(auth);
+            } catch (error) {
+                console.error("Sign Out Error:", error);
+                showMessage(`שגיאה ביציאה: ${error.message}`, 'error');
+            }
+        }
+
+        // --- אתחול Firebase ואימות ---
+
+        document.addEventListener('DOMContentLoaded', () => {
+            document.addEventListener('click', initializeAudioContext, { once: true });
+            document.addEventListener('keypress', initializeAudioContext, { once: true });
+
+            if (Object.keys(firebaseConfig).length > 0) {
+                app = initializeApp(firebaseConfig);
+                db = getFirestore(app);
+                auth = getAuth(app);
+                dbInitialized = true;
+
+                onAuthStateChanged(auth, async (user) => {
+                    if (user) {
+                        userId = user.uid;
+                        let loginText = `מחובר כ: ${user.displayName || user.email || "משתמש אנונימי"}`;
+                        loginStatusDisplay.innerHTML = `<span class="text-green-600 font-bold">✅ מחובר</span>: ${loginText} | <button onclick="signOutUser()" class="underline text-red-500 hover:text-red-700">התנתק</button>`;
+                        googleSignInButton.classList.add('hidden'); 
+                        
+                        userIdDisplay.textContent = `מזהה משתמש (Eco ID): ${userId}`;
+                        gameContainer.style.display = 'flex'; 
+                        
+                        setupGameListener(); 
+                        if (!authStateReady) {
+                            gameLoop(); 
+                            authStateReady = true;
+                        }
+                        
+                    } else {
+                        try {
+                            if (!authStateReady) { 
+                                if (initialAuthToken) {
+                                    await signInWithCustomToken(auth, initialAuthToken);
+                                } else {
+                                    await signInAnonymously(auth);
+                                }
+                            }
+                        } catch (error) {
+                            console.warn("Auth failed, waiting for user input.");
+                            loginStatusDisplay.innerHTML = `<span class="text-yellow-600 font-bold">⚠️ לא מחובר</span> | <button onclick="signInWithGoogle()" class="underline text-blue-500 hover:text-blue-700">התחבר עם גוגל</button>`;
+                            googleSignInButton.classList.remove('hidden');
+                        }
+                        authStateReady = true;
+                    }
+                });
+            } else {
+                showMessage("אירעה שגיאה באתחול Firebase. המשחק לא יישמר.", 'error');
+            }
+        });
+    </script>
+    <style>
+        /* סגנונות מותאמים אישית למראה סביבתי/ירוק */
+        body {
+            background-color: #e0f2f1; /* ירוק בהיר מאוד */
+            font-family: 'Varela Round', sans-serif;
+            direction: rtl;
+        }
+        .game-card {
+            background-color: #ffffff;
+            border: 5px solid #004d40; /* ירוק כהה */
+            box-shadow: 0 10px 20px rgba(0, 77, 64, 0.3);
+        }
+        .eco-stat {
+            background-color: #e0f2f1;
+            border-radius: 8px;
+            padding: 10px;
+        }
+        .eco-button {
+            transition: all 0.1s ease-in-out;
+            cursor: pointer;
+            box-shadow: 0 5px 0 0 #2e7d32;
+        }
+        .eco-button:active {
+            box-shadow: 0 2px 0 0 #2e7d32;
+            transform: translateY(3px);
+        }
+        .upgrade-button {
+            transition: all 0.1s ease-in-out;
+            box-shadow: 0 3px 0 0 #558b2f;
+        }
+        .upgrade-button:active {
+            /* שינוי: הסרת תזוזה (transform) בלחיצה והשארת אפקט "לחוץ" */
+            box-shadow: 0 1px 0 0 #558b2f; 
+            transform: none; 
+        }
+        .upgrade-button:disabled {
+            cursor: not-allowed;
+            box-shadow: none;
+            transform: none;
+        }
+        /* VFX: New style for floating score text */
+        @keyframes float-up {
+            from {
+                transform: translate(-50%, -50%);
+                opacity: 1;
+            }
+            to {
+                transform: translate(-50%, -100px); /* Move up and center */
+                opacity: 0;
+            }
+        }
+        .float-score {
+            animation: float-up 1s ease-out forwards;
+        }
+        
+        /* Make upgrade container scrollable and RELATIVE for absolute positioning of header */
+        #upgradeContainer {
+            max-height: 70vh; 
+            overflow-y: auto;
+            position: relative; /* הוספה קריטית למיקום אבסולוטי של הכותרת */
+            
+            /* סגנון יפה יותר לסקולבר ב-webkit */
+            scrollbar-width: thin;
+            scrollbar-color: #388e3c #e0f2f1;
+        }
+        #upgradeContainer::-webkit-scrollbar {
+            width: 8px;
+        }
+        #upgradeContainer::-webkit-scrollbar-thumb {
+            background-color: #388e3c;
+            border-radius: 4px;
+        }
+        #upgradeContainer::-webkit-scrollbar-track {
+            background-color: #e0f2f1;
+        }
+        
+        /* סגנון למודלים של Gemini AI */
+        .ai-modal-button {
+            box-shadow: 0 3px 0 0 #00897b;
+            transition: all 0.1s ease-in-out;
+        }
+        .ai-modal-button:active {
+            box-shadow: 0 1px 0 0 #00897b;
+            transform: translateY(2px);
+        }
+        
+        /* סגנון לכותרת האבסולוטית */
+        .upgrade-header-fixed {
+             /* absolute positioning ensures it stays at the top of the relative parent */
+            position: absolute; 
+            top: 0;
+            right: 0;
+            width: 100%;
+            z-index: 10;
+        }
+
+        /* סגנון לתוכן הניתן לגלילה, מתחיל לאחר גובה הכותרת */
+        .upgrade-content-scrollable {
+            /* p-6 is 1.5rem (24px). The header is about 40px tall. We need enough padding to clear the header. */
+            padding-top: 4.5rem; /* Give enough space for the absolute header + its padding/margins */
+        }
+    </style>
+</head>
+<body class="min-h-screen flex flex-col items-center justify-center p-4 text-right">
+
+    <div id="messageBox" class="hidden" role="alert"></div>
+
+    <div class="w-full max-w-4xl p-6 bg-white rounded-xl shadow-2xl space-y-4 text-center game-card mb-8">
+        <h1 class="text-4xl font-extrabold text-[#004d40]">EcoQuest: קליקר סביבתי</h1>
+        <p class="text-lg text-gray-600">צבור כוח ירוק כדי לנקות את הסביבה ולרכוש שדרוגים!</p>
+        <p class="text-sm text-gray-400 mb-2">© kats</p>
+        <div id="loginStatusDisplay" class="text-sm text-gray-500 break-words pt-2 border-t border-gray-200">טוען מצב אימות...</div>
+        <!-- כפתור גוגל גלוי רק אם אין משתמש מחובר -->
+        <button id="googleSignInButton" onclick="signInWithGoogle()" class="hidden w-full max-w-xs mx-auto mt-2 bg-blue-500 hover:bg-blue-600 text-white font-bold py-2 px-4 rounded-lg transition duration-150">
+            התחבר עם גוגל
+        </button>
+        <p id="userIdDisplay" class="text-xs text-gray-500 break-words">מזהה משתמש (Eco ID): טוען...</p>
+    </div>
+
+    <!-- גוף המשחק, מוסתר עד לאחר אימות -->
+    <div id="gameContainer" class="hidden w-full max-w-4xl grid grid-cols-1 lg:grid-cols-3 gap-6">
+
+        <!-- עמודת סטטיסטיקות וקליקר (שמאל למעלה) -->
+        <div class="lg:col-span-2 space-y-6">
+            
+            <!-- סטטיסטיקות ראשיות -->
+            <div class="grid grid-cols-3 gap-4 text-center">
+                <div class="eco-stat">
+                    <h2 class="text-base font-semibold text-gray-700">כוח ירוק כולל:</h2>
+                    <p id="scoreDisplay" class="text-4xl font-black text-[#388e3c] mt-1">0</p>
+                </div>
+                <div class="eco-stat">
+                    <h2 class="text-base font-semibold text-gray-700">כוח לקליק (PPC):</h2>
+                    <p id="ppcDisplay" class="text-3xl font-black text-[#558b2f] mt-1">1</p>
+                </div>
+                <div class="eco-stat">
+                    <h2 class="text-base font-semibold text-gray-700">כוח לשנייה (PPS):</h2>
+                    <p id="ppsDisplay" class="text-3xl font-black text-[#4caf50] mt-1">0</p>
+                </div>
+            </div>
+
+            <!-- כפתור הקליק הראשי + כפתורי Gemini -->
+            <div class="flex flex-col items-center p-6 bg-white rounded-xl shadow-inner border border-[#e0f2f1] space-y-4">
+                <button id="mainClickButton"
+                        onclick="handleGameClick()" 
+                        class="eco-button w-full max-w-xs h-64 bg-[#4caf50] hover:bg-green-600 text-white font-bold text-3xl rounded-full flex flex-col items-center justify-center transform transition duration-150 ease-in-out">
+                    <span id="clickEmoji" class="text-6xl mb-2">🌳</span>
+                    ניקוי ושתילה!
+                </button>
+                
+                <!-- כפתורי Gemini AI -->
+                <div class="flex justify-center space-x-4 space-x-reverse w-full max-w-lg">
+                    <button onclick="openChatModal('CHAT')" 
+                            class="ai-modal-button flex-1 px-4 py-2 bg-[#00bcd4] hover:bg-cyan-600 text-white font-bold rounded-lg transition duration-150">
+                        ✨ שאל את ה-Eco-AI
+                    </button>
+                    <button onclick="openChatModal('VISION')" 
+                            class="ai-modal-button flex-1 px-4 py-2 bg-[#009688] hover:bg-teal-600 text-white font-bold rounded-lg transition duration-150">
+                        ✨ דמיין את העולם הנקי
+                    </button>
+                </div>
+
+                <button onclick="showResetModal()" 
+                        class="mt-4 px-6 py-2 bg-red-700 text-white font-semibold rounded-lg shadow-md hover:bg-red-800 transition duration-150">
+                    איפוס משחק
+                </button>
+            </div>
+        </div>
+        
+        <!-- עמודת השיפורים (ימין למעלה) -->
+        <!-- הוספת position: relative ל-upgradeContainer -->
+        <div id="upgradeContainer" class="lg:col-span-1 bg-gray-50 p-6 rounded-xl shadow-lg border border-gray-200">
+            
+            <!-- כותרת מקובעת (Absolute) -->
+            <div class="upgrade-header-fixed bg-gray-50 border-b border-gray-200 p-6">
+                <h2 class="text-2xl font-bold text-[#004d40] text-center">שדרוגים סביבתיים (24)</h2>
+            </div>
+            
+            <!-- עטיפה לתוכן הניתן לגלילה - הוספת padding-top חזק כדי לא להתכסות ע"י הכותרת האבסולוטית -->
+            <div class="space-y-4 upgrade-content-scrollable"> 
+                <!-- שדרוג: זרעי עצים -->
+                <div class="flex items-center justify-between p-3 bg-white rounded-lg shadow-sm">
+                    <div class="flex items-start space-x-3 space-x-reverse">
+                        <span class="text-2xl">🌱</span>
+                        <div>
+                            <h3 class="font-semibold text-lg text-gray-800">זרעי עצים</h3>
+                            <p class="text-sm text-gray-500">משפר את הכוח לקליק (PPC +1).</p>
+                            <p class="text-xs mt-1">רמה: <span id="treeSeedLevel" class="font-bold text-[#388e3c]">0</span></p>
+                        </div>
+                    </div>
+                    <button id="treeSeedButton" onclick="buyUpgrade('treeSeed')" class="upgrade-button px-4 py-2 bg-[#8bc34a] text-white font-bold rounded-full text-sm whitespace-nowrap">
+                        קנה (<span id="treeSeedCost">10</span> כ"י)
+                    </button>
+                </div>
+
+                <!-- שדרוג: פאנל סולארי -->
+                <div class="flex items-center justify-between p-3 bg-white rounded-lg shadow-sm">
+                    <div class="flex items-start space-x-3 space-x-reverse">
+                        <span class="text-2xl">⚡</span>
+                        <div>
+                            <h3 class="font-semibold text-lg text-gray-800">פאנל סולארי</h3>
+                            <p class="text-sm text-gray-500">מייצר כוח ירוק אוטומטי (PPS +5).</p>
+                            <p class="text-xs mt-1">רמה: <span id="solarPanelLevel" class="font-bold text-[#388e3c]">0</span></p>
+                        </div>
+                    </div>
+                    <button id="solarPanelButton" onclick="buyUpgrade('solarPanel')" class="upgrade-button px-4 py-2 bg-[#8bc34a] text-white font-bold rounded-full text-sm whitespace-nowrap">
+                        קנה (<span id="solarPanelCost">100</span> כ"י)
+                    </button>
+                </div>
+
+                <!-- שדרוג: מסנן פחמן -->
+                <div class="flex items-center justify-between p-3 bg-white rounded-lg shadow-sm">
+                    <div class="flex items-start space-x-3 space-x-reverse">
+                        <span class="text-2xl">💨</span>
+                        <div>
+                            <h3 class="font-semibold text-lg text-gray-800">מסנן פחמן</h3>
+                            <p class="text-sm text-gray-500">מסנן אוויר מתקדם (PPC +5).</p>
+                            <p class="text-xs mt-1">רמה: <span id="carbonFilterLevel" class="font-bold text-[#388e3c]">0</span></p>
+                        </div>
+                    </div>
+                    <button id="carbonFilterButton" onclick="buyUpgrade('carbonFilter')" class="upgrade-button px-4 py-2 bg-[#8bc34a] text-white font-bold rounded-full text-sm whitespace-nowrap">
+                        קנה (<span id="carbonFilterCost">500</span> כ"י)
+                    </button>
+                </div>
+
+                <!-- שדרוג: חוות הידרופוניקה -->
+                <div class="flex items-center justify-between p-3 bg-white rounded-lg shadow-sm">
+                    <div class="flex items-start space-x-3 space-x-reverse">
+                        <span class="text-2xl">💧</span>
+                        <div>
+                            <h3 class="font-semibold text-lg text-gray-800">חוות הידרופוניקה</h3>
+                            <p class="text-sm text-gray-500">מערכת גידול אוטומטית (PPS +50).</p>
+                            <p class="text-xs mt-1">רמה: <span id="hydroFarmLevel" class="font-bold text-[#388e3c]">0</span></p>
+                        </div>
+                    </div>
+                    <button id="hydroFarmButton" onclick="buyUpgrade('hydroFarm')" class="upgrade-button px-4 py-2 bg-[#8bc34a] text-white font-bold rounded-full text-sm whitespace-nowrap">
+                        קנה (<span id="hydroFarmCost">5,000</span> כ"י)
+                    </button>
+                </div>
+                
+                <!-- שדרוג: טורבינת רוח -->
+                <div class="flex items-center justify-between p-3 bg-white rounded-lg shadow-sm">
+                    <div class="flex items-start space-x-3 space-x-reverse">
+                        <span class="text-2xl">🌬️</span>
+                        <div>
+                            <h3 class="font-semibold text-lg text-gray-800">טורבינת רוח</h3>
+                            <p class="text-sm text-gray-500">מייצרת אנרגיה יציבה (PPS +150).</p>
+                            <p class="text-xs mt-1">רמה: <span id="windTurbineLevel" class="font-bold text-[#388e3c]">0</span></p>
+                        </div>
+                    </div>
+                    <button id="windTurbineButton" onclick="buyUpgrade('windTurbine')" class="upgrade-button px-4 py-2 bg-[#8bc34a] text-white font-bold rounded-full text-sm whitespace-nowrap">
+                        קנה (<span id="windTurbineCost">15,000</span> כ"י)
+                    </button>
+                </div>
+
+                <!-- שדרוג: רחפן אקולוגי -->
+                <div class="flex items-center justify-between p-3 bg-white rounded-lg shadow-sm">
+                    <div class="flex items-start space-x-3 space-x-reverse">
+                        <span class="text-2xl">🚁</span>
+                        <div>
+                            <h3 class="font-semibold text-lg text-gray-800">רחפן אקולוגי</h3>
+                            <p class="text-sm text-gray-500">אוסף פסולת ביעילות (PPC +15).</p>
+                            <p class="text-xs mt-1">רמה: <span id="ecoDroneLevel" class="font-bold text-[#388e3c]">0</span></p>
+                        </div>
+                    </div>
+                    <button id="ecoDroneButton" onclick="buyUpgrade('ecoDrone')" class="upgrade-button px-4 py-2 bg-[#8bc34a] text-white font-bold rounded-full text-sm whitespace-nowrap">
+                        קנה (<span id="ecoDroneCost">50,000</span> כ"י)
+                    </button>
+                </div>
+
+                <!-- שדרוג: מטהר מים -->
+                <div class="flex items-center justify-between p-3 bg-white rounded-lg shadow-sm">
+                    <div class="flex items-start space-x-3 space-x-reverse">
+                        <span class="text-2xl">🌊</span>
+                        <div>
+                            <h3 class="font-semibold text-lg text-gray-800">מטהר מים</h3>
+                            <p class="text-sm text-gray-500">מנקה מקורות מים גדולים (PPS +500).</p>
+                            <p class="text-xs mt-1">רמה: <span id="waterPurifierLevel" class="font-bold text-[#388e3c]">0</span></p>
+                        </div>
+                    </div>
+                    <button id="waterPurifierButton" onclick="buyUpgrade('waterPurifier')" class="upgrade-button px-4 py-2 bg-[#8bc34a] text-white font-bold rounded-full text-sm whitespace-nowrap">
+                        קנה (<span id="waterPurifierCost">100,000</span> כ"י)
+                    </button>
+                </div>
+
+                <!-- שדרוג: מרכז מיחזור אוטומטי -->
+                <div class="flex items-center justify-between p-3 bg-white rounded-lg shadow-sm">
+                    <div class="flex items-start space-x-3 space-x-reverse">
+                        <span class="text-2xl">♻️</span>
+                        <div>
+                            <h3 class="font-semibold text-lg text-gray-800">מרכז מיחזור אוטומטי</h3>
+                            <p class="text-sm text-gray-500">ממקסם את יעילות המיחזור (PPC +40).</p>
+                            <p class="text-xs mt-1">רמה: <span id="recyclingHubLevel" class="font-bold text-[#388e3c]">0</span></p>
+                        </div>
+                    </div>
+                    <button id="recyclingHubButton" onclick="buyUpgrade('recyclingHub')" class="upgrade-button px-4 py-2 bg-[#8bc34a] text-white font-bold rounded-full text-sm whitespace-nowrap">
+                        קנה (<span id="recyclingHubCost">250,000</span> כ"י)
+                    </button>
+                </div>
+
+                <!-- שדרוג: מפעל דלק ביולוגי -->
+                <div class="flex items-center justify-between p-3 bg-white rounded-lg shadow-sm">
+                    <div class="flex items-start space-x-3 space-x-reverse">
+                        <span class="text-2xl">⛽</span>
+                        <div>
+                            <h3 class="font-semibold text-lg text-gray-800">מפעל דלק ביולוגי</h3>
+                            <p class="text-sm text-gray-500">המרת פסולת לאנרגיה (PPS +1,500).</p>
+                            <p class="text-xs mt-1">רמה: <span id="bioFuelPlantLevel" class="font-bold text-[#388e3c]">0</span></p>
+                        </div>
+                    </div>
+                    <button id="bioFuelPlantButton" onclick="buyUpgrade('bioFuelPlant')" class="upgrade-button px-4 py-2 bg-[#8bc34a] text-white font-bold rounded-full text-sm whitespace-nowrap">
+                        קנה (<span id="bioFuelPlantCost">500,000</span> כ"י)
+                    </button>
+                </div>
+
+                <!-- שדרוג: תכנון עיר ירוקה -->
+                <div class="flex items-center justify-between p-3 bg-white rounded-lg shadow-sm">
+                    <div class="flex items-start space-x-3 space-x-reverse">
+                        <span class="text-2xl">🏙️</span>
+                        <div>
+                            <h3 class="font-semibold text-lg text-gray-800">תכנון עיר ירוקה</h3>
+                            <p class="text-sm text-gray-500">השפעה רחבה על ה-PPC (+100).</p>
+                            <p class="text-xs mt-1">רמה: <span id="cityPlanLevel" class="font-bold text-[#388e3c]">0</span></p>
+                        </div>
+                    </div>
+                    <button id="cityPlanButton" onclick="buyUpgrade('cityPlan')" class="upgrade-button px-4 py-2 bg-[#8bc34a] text-white font-bold rounded-full text-sm whitespace-nowrap">
+                        קנה (<span id="cityPlanCost">1,000,000</span> כ"י)
+                    </button>
+                </div>
+
+                <!-- שדרוג: מערכת ניקוי אוקיינוסים -->
+                <div class="flex items-center justify-between p-3 bg-white rounded-lg shadow-sm">
+                    <div class="flex items-start space-x-3 space-x-reverse">
+                        <span class="text-2xl">🐠</span>
+                        <div>
+                            <h3 class="font-semibold text-lg text-gray-800">מערכת ניקוי אוקיינוסים</h3>
+                            <p class="text-sm text-gray-500">מנטרלת זיהום ימי (PPS +5,000).</p>
+                            <p class="text-xs mt-1">רמה: <span id="oceanCleanerLevel" class="font-bold text-[#388e3c]">0</span></p>
+                        </div>
+                    </div>
+                    <button id="oceanCleanerButton" onclick="buyUpgrade('oceanCleaner')" class="upgrade-button px-4 py-2 bg-[#8bc34a] text-white font-bold rounded-full text-sm whitespace-nowrap">
+                        קנה (<span id="oceanCleanerCost">3,000,000</span> כ"י)
+                    </button>
+                </div>
+
+                <!-- שדרוג: חווה אנכית -->
+                <div class="flex items-center justify-between p-3 bg-white rounded-lg shadow-sm">
+                    <div class="flex items-start space-x-3 space-x-reverse">
+                        <span class="text-2xl">🥕</span>
+                        <div>
+                            <h3 class="font-semibold text-lg text-gray-800">חווה אנכית</h3>
+                            <p class="text-sm text-gray-500">מייעלת שימוש בקרקע (PPC +250).</p>
+                            <p class="text-xs mt-1">רמה: <span id="verticalFarmLevel" class="font-bold text-[#388e3c]">0</span></p>
+                        </div>
+                    </div>
+                    <button id="verticalFarmButton" onclick="buyUpgrade('verticalFarm')" class="upgrade-button px-4 py-2 bg-[#8bc34a] text-white font-bold rounded-full text-sm whitespace-nowrap">
+                        קנה (<span id="verticalFarmCost">8,000,000</span> כ"י)
+                    </button>
+                </div>
+
+                <!-- שדרוג: אנרגיה גיאותרמית -->
+                <div class="flex items-center justify-between p-3 bg-white rounded-lg shadow-sm">
+                    <div class="flex items-start space-x-3 space-x-reverse">
+                        <span class="text-2xl">🌋</span>
+                        <div>
+                            <h3 class="font-semibold text-lg text-gray-800">אנרגיה גיאותרמית</h3>
+                            <p class="text-sm text-gray-500">כוח תת-קרקעי (PPS +15,000).</p>
+                            <p class="text-xs mt-1">רמה: <span id="geothermalLevel" class="font-bold text-[#388e3c]">0</span></p>
+                        </div>
+                    </div>
+                    <button id="geothermalButton" onclick="buyUpgrade('geothermal')" class="upgrade-button px-4 py-2 bg-[#8bc34a] text-white font-bold rounded-full text-sm whitespace-nowrap">
+                        קנה (<span id="geothermalCost">20,000,000</span> כ"י)
+                    </button>
+                </div>
+
+                <!-- שדרוג: מערכת AI למיטוב -->
+                <div class="flex items-center justify-between p-3 bg-white rounded-lg shadow-sm">
+                    <div class="flex items-start space-x-3 space-x-reverse">
+                        <span class="text-2xl">🧠</span>
+                        <div>
+                            <h3 class="font-semibold text-lg text-gray-800">מערכת AI למיטוב</h3>
+                            <p class="text-sm text-gray-500">מייעלת את כל פעולות הקליק (PPC +600).</p>
+                            <p class="text-xs mt-1">רמה: <span id="aiOptimizerLevel" class="font-bold text-[#388e3c]">0</span></p>
+                        </div>
+                    </div>
+                    <button id="aiOptimizerButton" onclick="buyUpgrade('aiOptimizer')" class="upgrade-button px-4 py-2 bg-[#8bc34a] text-white font-bold rounded-full text-sm whitespace-nowrap">
+                        קנה (<span id="aiOptimizerCost">50,000,000</span> כ"י)
+                    </button>
+                </div>
+
+                <!-- שדרוג: מעבדה לבשר מתורבת -->
+                <div class="flex items-center justify-between p-3 bg-white rounded-lg shadow-sm">
+                    <div class="flex items-start space-x-3 space-x-reverse">
+                        <span class="text-2xl">🧪</span>
+                        <div>
+                            <h3 class="font-semibold text-lg text-gray-800">מעבדה לבשר מתורבת</h3>
+                            <p class="text-sm text-gray-500">מפחיתה פליטות חקלאיות (PPS +50,000).</p>
+                            <p class="text-xs mt-1">רמה: <span id="synMeatLevel" class="font-bold text-[#388e3c]">0</span></p>
+                        </div>
+                    </div>
+                    <button id="synMeatButton" onclick="buyUpgrade('synMeat')" class="upgrade-button px-4 py-2 bg-[#8bc34a] text-white font-bold rounded-full text-sm whitespace-nowrap">
+                        קנה (<span id="synMeatCost">100,000,000</span> כ"י)
+                    </button>
+                </div>
+
+                <!-- שדרוג: לכידת פחמן אטמוספרי -->
+                <div class="flex items-center justify-between p-3 bg-white rounded-lg shadow-sm">
+                    <div class="flex items-start space-x-3 space-x-reverse">
+                        <span class="text-2xl">☁️</span>
+                        <div>
+                            <h3 class="font-semibold text-lg text-gray-800">לכידת פחמן אטמוספרי</h3>
+                            <p class="text-sm text-gray-500">ניקוי ישיר מהאוויר (PPC +2,000).</p>
+                            <p class="text-xs mt-1">רמה: <span id="atmCaptureLevel" class="font-bold text-[#388e3c]">0</span></p>
+                        </div>
+                    </div>
+                    <button id="atmCaptureButton" onclick="buyUpgrade('atmCapture')" class="upgrade-button px-4 py-2 bg-[#8bc34a] text-white font-bold rounded-full text-sm whitespace-nowrap">
+                        קנה (<span id="atmCaptureCost">300,000,000</span> כ"י)
+                    </button>
+                </div>
+
+                <!-- שדרוג: ניקוי מיקרוביאלי -->
+                <div class="flex items-center justify-between p-3 bg-white rounded-lg shadow-sm">
+                    <div class="flex items-start space-x-3 space-x-reverse">
+                        <span class="text-2xl">🔬</span>
+                        <div>
+                            <h3 class="font-semibold text-lg text-gray-800">ניקוי מיקרוביאלי</h3>
+                            <p class="text-sm text-gray-500">מפרק זיהום אורגני (PPS +200,000).</p>
+                            <p class="text-xs mt-1">רמה: <span id="microbialLevel" class="font-bold text-[#388e3c]">0</span></p>
+                        </div>
+                    </div>
+                    <button id="microbialButton" onclick="buyUpgrade('microbial')" class="upgrade-button px-4 py-2 bg-[#8bc34a] text-white font-bold rounded-full text-sm whitespace-nowrap">
+                        קנה (<span id="microbialCost">800,000,000</span> כ"י)
+                    </button>
+                </div>
+
+                <!-- שדרוג: רשת שיתוף גלובלית -->
+                <div class="flex items-center justify-between p-3 bg-white rounded-lg shadow-sm">
+                    <div class="flex items-start space-x-3 space-x-reverse">
+                        <span class="text-2xl">🌐</span>
+                        <div>
+                            <h3 class="font-semibold text-lg text-gray-800">רשת שיתוף גלובלית</h3>
+                            <p class="text-sm text-gray-500">מאחד כוחות קליק עולמיים (PPC +5,000).</p>
+                            <p class="text-xs mt-1">רמה: <span id="globalNetLevel" class="font-bold text-[#388e3c]">0</span></p>
+                        </div>
+                    </div>
+                    <button id="globalNetButton" onclick="buyUpgrade('globalNet')" class="upgrade-button px-4 py-2 bg-[#8bc34a] text-white font-bold rounded-full text-sm whitespace-nowrap">
+                        קנה (<span id="globalNetCost">2,000,000,000</span> כ"י)
+                    </button>
+                </div>
+
+                <!-- שדרוג: כור היתוך נקי -->
+                <div class="flex items-center justify-between p-3 bg-white rounded-lg shadow-sm">
+                    <div class="flex items-start space-x-3 space-x-reverse">
+                        <span class="text-2xl">⚛️</span>
+                        <div>
+                            <h3 class="font-semibold text-lg text-gray-800">כור היתוך נקי</h3>
+                            <p class="text-sm text-gray-500">אנרגיה אינסופית (PPS +1,000,000).</p>
+                            <p class="text-xs mt-1">רמה: <span id="fusionReactorLevel" class="font-bold text-[#388e3c]">0</span></p>
+                        </div>
+                    </div>
+                    <button id="fusionReactorButton" onclick="buyUpgrade('fusionReactor')" class="upgrade-button px-4 py-2 bg-[#8bc34a] text-white font-bold rounded-full text-sm whitespace-nowrap">
+                        קנה (<span id="fusionReactorCost">5,000,000,000</span> כ"י)
+                    </button>
+                </div>
+
+                <!-- שדרוג: יחידת טרה-פורמינג -->
+                <div class="flex items-center justify-between p-3 bg-white rounded-lg shadow-sm">
+                    <div class="flex items-start space-x-3 space-x-reverse">
+                        <span class="text-2xl">🌍</span>
+                        <div>
+                            <h3 class="font-semibold text-lg text-gray-800">יחידת טרה-פורמינג</h3>
+                            <p class="text-sm text-gray-500">השפעה על אקלים כוכבי לכת (PPC +15,000).</p>
+                            <p class="text-xs mt-1">רמה: <span id="terraformerLevel" class="font-bold text-[#388e3c]">0</span></p>
+                        </div>
+                    </div>
+                    <button id="terraformerButton" onclick="buyUpgrade('terraformer')" class="upgrade-button px-4 py-2 bg-[#8bc34a] text-white font-bold rounded-full text-sm whitespace-nowrap">
+                        קנה (<span id="terraformerCost">10,000,000,000</span> כ"י)
+                    </button>
+                </div>
+
+                <!-- שדרוג: חוק ירוק אוניברסלי -->
+                <div class="flex items-center justify-between p-3 bg-white rounded-lg shadow-sm">
+                    <div class="flex items-start space-x-3 space-x-reverse">
+                        <span class="text-2xl">⚖️</span>
+                        <div>
+                            <h3 class="font-semibold text-lg text-gray-800">חוק ירוק אוניברסלי</h3>
+                            <p class="text-sm text-gray-500">רגולציה מחייבת (PPS +5,000,000).</p>
+                            <p class="text-xs mt-1">רמה: <span id="greenLawLevel" class="font-bold text-[#388e3c]">0</span></p>
+                        </div>
+                    </div>
+                    <button id="greenLawButton" onclick="buyUpgrade('greenLaw')" class="upgrade-button px-4 py-2 bg-[#8bc34a] text-white font-bold rounded-full text-sm whitespace-nowrap">
+                        קנה (<span id="greenLawCost">50,000,000,000</span> כ"י)
+                    </button>
+                </div>
+
+                <!-- שדרוג: זרעים בין-כוכביים -->
+                <div class="flex items-center justify-between p-3 bg-white rounded-lg shadow-sm">
+                    <div class="flex items-start space-x-3 space-x-reverse">
+                        <span class="text-2xl">💫</span>
+                        <div>
+                            <h3 class="font-semibold text-lg text-gray-800">זרעים בין-כוכביים</h3>
+                            <p class="text-sm text-gray-500">טכנולוגיית חיים מתקדמת (PPC +50,000).</p>
+                            <p class="text-xs mt-1">רמה: <span id="starSeedsLevel" class="font-bold text-[#388e3c]">0</span></p>
+                        </div>
+                    </div>
+                    <button id="starSeedsButton" onclick="buyUpgrade('starSeeds')" class="upgrade-button px-4 py-2 bg-[#8bc34a] text-white font-bold rounded-full text-sm whitespace-nowrap">
+                        קנה (<span id="starSeedsCost">150,000,000,000</span> כ"י)
+                    </button>
+                </div>
+
+                <!-- שדרוג: ניקוי גלקטי -->
+                <div class="flex items-center justify-between p-3 bg-white rounded-lg shadow-sm">
+                    <div class="flex items-start space-x-3 space-x-reverse">
+                        <span class="text-2xl">🌌</span>
+                        <div>
+                            <h3 class="font-semibold text-lg text-gray-800">ניקוי גלקטי</h3>
+                            <p class="text-sm text-gray-500">מטהר את כל המערכת (PPS +20,000,000).</p>
+                            <p class="text-xs mt-1">רמה: <span id="galacticLevel" class="font-bold text-[#388e3c]">0</span></p>
+                        </div>
+                    </div>
+                    <button id="galacticButton" onclick="buyUpgrade('galactic')" class="upgrade-button px-4 py-2 bg-[#8bc34a] text-white font-bold rounded-full text-sm whitespace-nowrap">
+                        קנה (<span id="galacticCost">500,000,000,000</span> כ"י)
+                    </button>
+                </div>
+
+                <!-- שדרוג: אוטופיה אקולוגית -->
+                <div class="flex items-center justify-between p-3 bg-white rounded-lg shadow-sm">
+                    <div class="flex items-start space-x-3 space-x-reverse">
+                        <span class="text-2xl">🧘</span>
+                        <div>
+                            <h3 class="font-semibold text-lg text-gray-800">אוטופיה אקולוגית</h3>
+                            <p class="text-sm text-gray-500">המטרה הסופית (PPC +100,000).</p>
+                            <p class="text-xs mt-1">רמה: <span id="ecoUtopiaLevel" class="font-bold text-[#388e3c]">0</span></p>
+                        </div>
+                    </div>
+                    <button id="ecoUtopiaButton" onclick="buyUpgrade('ecoUtopia')" class="upgrade-button px-4 py-2 bg-[#8bc34a] text-white font-bold rounded-full text-sm whitespace-nowrap">
+                        קנה (<span id="ecoUtopiaCost">1,000,000,000,000</span> כ"י)
+                    </button>
+                </div>
+            </div>
+        </div>
+
+    </div>
+
+    <!-- חלון קופץ לאישור איפוס (Modal) -->
+    <div id="resetModal" class="hidden fixed inset-0 z-50 bg-black bg-opacity-50 items-center justify-center p-4" aria-modal="true" role="dialog">
+        <div class="bg-white rounded-xl shadow-2xl p-6 w-full max-w-md text-center">
+            <h3 class="text-xl font-bold text-red-600 mb-4">אישור איפוס משחק</h3>
+            <p class="text-gray-700 mb-6">האם אתה בטוח שברצונך לאפס את המשחק?</p>
+            <div class="flex justify-center space-x-4 space-x-reverse">
+                <button onclick="confirmReset()" class="bg-red-600 hover:bg-red-700 text-white font-bold py-2 px-6 rounded-lg transition duration-150 shadow-lg">
+                    אישור
+                </button>
+                <button onclick="cancelReset()" class="bg-gray-300 hover:bg-gray-400 text-gray-800 font-bold py-2 px-6 rounded-lg transition duration-150 shadow-lg">
+                    ביטול
+                </button>
+            </div>
+        </div>
+    </div>
+    
+    <!-- חלון קופץ ל-Gemini AI (Chat/Vision Modal) -->
+    <div id="chatModal" class="hidden fixed inset-0 z-50 bg-black bg-opacity-70 items-center justify-center p-4" aria-modal="true" role="dialog">
+        <div class="bg-white rounded-xl shadow-2xl p-6 w-full max-w-xl text-right">
+            <div class="flex justify-between items-center border-b pb-3 mb-4">
+                <h3 id="chatTitle" class="text-2xl font-bold text-[#004d40]">✨ שאל את ה-Eco-AI</h3>
+                <button onclick="closeChatModal()" class="text-gray-500 hover:text-gray-800 text-3xl font-light leading-none">
+                    &times;
+                </button>
+            </div>
+
+            <!-- אזור תיאור העולם הנקי (רק עבור Vision) -->
+            <div id="visionOutput" class="mb-4 hidden">
+                <!-- כאן יוצג התיאור הפואטי שה-AI יצר -->
+            </div>
+
+            <!-- אזור הצ'אט/פלט -->
+            <div id="chatOutput" class="min-h-24 max-h-64 overflow-y-auto p-3 bg-gray-50 rounded-lg border border-gray-200 mb-4 text-sm">
+                <!-- כאן יוצגו התשובות והציטוטים של ה-AI -->
+            </div>
+
+            <!-- קלט ופקדים -->
+            <div class="flex space-x-2 space-x-reverse">
+                <input type="text" id="chatInput" onkeypress="if(event.key === 'Enter') sendChatQuery()"
+                       class="flex-1 p-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-[#4caf50] focus:border-transparent text-sm"
+                       placeholder="...שאל את ה-AI על כל נושא אקולוגי">
+                <button id="chatSendButton" onclick="sendChatQuery()"
+                        class="px-6 py-2 bg-[#4caf50] hover:bg-green-600 text-white font-bold rounded-lg transition duration-150">
+                    שאל
+                </button>
+            </div>
+        </div>
+    </div>
+
+</body>
+</html>
